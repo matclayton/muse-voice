@@ -1,0 +1,5 @@
+# Muse SDK token (mgst_…) — never commit
+.sdk-token
+# Flash backups of the original Voice PE firmware
+backups/
+.DS_Store

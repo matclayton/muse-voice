@@ -1,0 +1,57 @@
+diff --git a/esp32/main/voice.c b/esp32/main/voice.c
+index 596ef21..25efd2e 100644
+--- a/esp32/main/voice.c
++++ b/esp32/main/voice.c
+@@ -140,9 +140,12 @@ static bool pressed_again(TickType_t wait) {
+ }
+ 
+ // Stream the microphone into the turn until release (plus a tail) or the
+-// limit. Returns the number of samples, 0 if the capture failed.
+-static size_t record(void) {
++// limit. Returns the number of samples, 0 if the capture failed. *held gets
++// the samples up to the release: the tail after it doesn't count toward the
++// tap/note threshold (as in mg_turn), or no human tap would be short enough.
++static size_t record(size_t *held) {
+     static int16_t chunk[CAPTURE_CHUNK];
++    *held = 0;
+     if (voice_board_mic_start() != ESP_OK) return 0;
+     size_t samples = 0;
+     int64_t stop_at = 0;
+@@ -150,6 +153,7 @@ static size_t record(void) {
+         voice_evt_t evt;
+         if (!stop_at && xQueueReceive(s_events, &evt, 0) == pdTRUE && evt == EVT_RELEASE) {
+             stop_at = esp_timer_get_time() + RELEASE_TAIL_MS * 1000LL;
++            *held = samples;
+         }
+         if (stop_at && esp_timer_get_time() >= stop_at) break;
+         int peak = 0;
+@@ -161,6 +165,7 @@ static size_t record(void) {
+         led_status_set_level(peak / 12000.0f);
+     }
+     voice_board_mic_stop();
++    if (!stop_at) *held = samples;   // no release: the limit, the mute switch or a mic failure
+     if (samples >= CAPTURE_MAX) ESP_LOGI(TAG, "capture limit reached");
+     return samples;
+ }
+@@ -499,7 +504,8 @@ static bool run_turn(void) {
+     led_status_set_level(0);
+     led_status_set_voice(LED_VOICE_LISTENING);
+     muse_hatch_turn_begin();
+-    size_t samples = record();
++    size_t held = 0;
++    size_t samples = record(&held);
+     if (voice_board_muted()) {
+         // Muted during the press: the turn ends unsent, no call.
+         muse_hatch_turn_cancel();
+@@ -507,9 +513,10 @@ static bool run_turn(void) {
+         led_status_set_voice(LED_VOICE_IDLE);
+         return false;
+     }
+-    if (samples < VOICE_MIC_RATE * CAPTURE_MIN_MS / 1000) {
++    if (held < VOICE_MIC_RATE * CAPTURE_MIN_MS / 1000) {
+         muse_hatch_turn_cancel();
+         if (!samples) return fail("microphone unavailable");
++        ESP_LOGI(TAG, "a tap (%u ms held)", (unsigned)(held * 1000 / VOICE_MIC_RATE));
+ #if CONFIG_MUSE_REALTIME_VOICE
+         // A tap: a call, beside holding for a note.
+         if (muse_voice_call_ready()) {

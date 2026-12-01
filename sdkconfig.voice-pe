@@ -1,0 +1,9 @@
+# Our settings on top of the SDK's devices/sdkconfig.home-assistant-voice.
+# voice-pe.sh applies each CONFIG_ line to the build's sdkconfig before
+# building. Keep secrets out of this file (the token lives in .sdk-token).
+
+# Live voice calls: tap the centre button to call Muse, who answers through
+# the speaker. Full duplex on this board (MUSE_REALTIME_VOICE_AEC_DUPLEX
+# defaults on) because the XMOS cancels the speaker's echo. Off by default in
+# the SDK. Required for spoken replies to a wake word (BUILD_PLAN.md step 2).
+CONFIG_MUSE_REALTIME_VOICE=y
