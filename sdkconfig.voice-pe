@@ -7,3 +7,22 @@
 # defaults on) because the XMOS cancels the speaker's echo. Off by default in
 # the SDK. Required for spoken replies to a wake word (BUILD_PLAN.md step 2).
 CONFIG_MUSE_REALTIME_VOICE=y
+
+# "Hey Muse" wake word (BUILD_PLAN.md steps 3-6): ESP-SR WakeNet while idle,
+# a live call on a hit. Its model image goes in the "model" partition, so
+# this build uses the Voice PE table with that partition added.
+CONFIG_VOICE_PE_WAKE_WORD=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions_voice_pe.csv"
+# The "Hi/Hey Muse" WakeNet10 model, packed into the model partition.
+CONFIG_SR_WN_WN10_HIMUSE=y
+
+# ESP-SR/esp-dl link ~19 KB of static data and IRAM code into internal SRAM,
+# which on the S3 is shared with the heap: with the wake word the largest free
+# block fell to 7 KB, under the 12 KB a Noise session task needs to restart.
+# Keep the Wi-Fi and lwIP hot paths in flash instead, as the SDK's own
+# devices/sdkconfig.muse does for its S3 boards; a voice call's few hundred
+# kbit/s don't need them in IRAM.
+CONFIG_ESP_WIFI_IRAM_OPT=n
+CONFIG_ESP_WIFI_RX_IRAM_OPT=n
+CONFIG_LWIP_IRAM_OPTIMIZATION=n
+CONFIG_LWIP_EXTRA_IRAM_OPTIMIZATION=n

@@ -1,0 +1,518 @@
+diff --git a/esp32/main/CMakeLists.txt b/esp32/main/CMakeLists.txt
+index 8193b55..a9b7cf5 100644
+--- a/esp32/main/CMakeLists.txt
++++ b/esp32/main/CMakeLists.txt
+@@ -197,6 +197,9 @@ if(CONFIG_HOMEHUB_VOICE)
+         "voice_muse_chat.c"
+         "voice_player.c"
+     )
++    if(CONFIG_VOICE_PE_WAKE_WORD)
++        list(APPEND GADGET_SRCS "voice_wake.c")
++    endif()
+     include("voice_board_select.cmake")
+ endif()
+ 
+diff --git a/esp32/main/Kconfig.projbuild b/esp32/main/Kconfig.projbuild
+index be27bc8..9cbec90 100644
+--- a/esp32/main/Kconfig.projbuild
++++ b/esp32/main/Kconfig.projbuild
+@@ -798,6 +798,27 @@ menu "ESP32 Device SDK"
+ 
+     endchoice
+ 
++    config VOICE_PE_WAKE_WORD
++        bool "Voice PE: \"Hey Muse\" wake word (experimental)"
++        depends on HOMEHUB_VOICE_BOARD_VOICE_PE && MUSE_REALTIME_VOICE && SPIRAM
++        default n
++        help
++            Listens for "Hi Muse" / "Hey Muse" with ESP-SR WakeNet
++            (wn9_himuse/wn10_himuse) while idle and starts a live voice call
++            on a hit. Pulls in espressif/esp-sr and needs a "model" data
++            partition holding the ESP-SR model image (use
++            partitions_voice_pe.csv). The mic runs while idle; the mute switch
++            stops it. Off by default: without it nothing from ESP-SR is
++            linked and the voice task behaves as before.
++
++    config VOICE_PE_WAKE_DET_MODE_90
++        bool "Voice PE wake word: stricter threshold (fewer false wakes)"
++        depends on VOICE_PE_WAKE_WORD
++        default n
++        help
++            DET_MODE_90 instead of DET_MODE_95: fewer false wakes from TV or
++            talk, at the cost of more misses.
++
+     config HOMEHUB_SENSECAP_SENSORS
+         bool "SenseCAP Indicator air sensors (sensors.read)"
+         depends on HOMEHUB_LED_BACKEND_SENSECAP_ST7701
+diff --git a/esp32/main/idf_component.yml b/esp32/main/idf_component.yml
+index 276161b..ca27791 100644
+--- a/esp32/main/idf_component.yml
++++ b/esp32/main/idf_component.yml
+@@ -36,6 +36,12 @@ dependencies:
+     version: ">=1.5.0,<2.0.0"
+     rules:
+       - if: "target == esp32s3"
++  # The Voice PE wake word (CONFIG_VOICE_PE_WAKE_WORD): WakeNet and its
++  # model image, flashed into the "model" partition.
++  espressif/esp-sr:
++    version: "~2.6.1"
++    rules:
++      - if: "$CONFIG{VOICE_PE_WAKE_WORD} == True"
+   idf:
+     version: ">=5.1"
+   # The Waveshare P4 3.5's Wi-Fi and BLE are on its ESP32-C6, over SDIO.
+diff --git a/esp32/main/voice.c b/esp32/main/voice.c
+index 25efd2e..b3a3e70 100644
+--- a/esp32/main/voice.c
++++ b/esp32/main/voice.c
+@@ -37,6 +37,9 @@
+ #include "voice_board.h"
+ #include "voice_muse_chat.h"
+ #include "voice_player.h"
++#if CONFIG_VOICE_PE_WAKE_WORD
++#include "voice_wake.h"
++#endif
+ #if CONFIG_MUSE_REALTIME_VOICE
+ #include "muse_voice_call.h"
+ #include "muse_voice_call_core.h"
+@@ -565,6 +568,53 @@ static bool on_press(bool pressed) {
+     return true;
+ }
+ 
++#if CONFIG_VOICE_PE_WAKE_WORD
++// Idle with the wake word: while nothing else needs the microphone, this task
++// keeps it open and feeds 20 ms chunks to the detector, so it stays the mic's
++// only reader. It closes the mic before a turn or a call (each opens its own)
++// and for the mute switch, Muse being unreachable, or a pairing waiting for
++// its confirmation. Returns true for a press (the caller runs the turn as
++// before), false to come round again; a wake word runs its call here.
++static bool idle_listen(void) {
++    static int16_t chunk[CAPTURE_CHUNK];
++    static bool mic_on;
++    bool can_listen = voice_wake_ready() && !voice_board_muted() && muse_voice_call_ready() &&
++                      !link_pairing_confirmation_required();
++    if (!can_listen) {
++        if (mic_on) {
++            voice_board_mic_stop();
++            mic_on = false;
++        }
++        return pressed_again(pdMS_TO_TICKS(100));
++    }
++    if (!mic_on) {
++        if (voice_board_mic_start() != ESP_OK) {
++            ESP_LOGW(TAG, "wake word: microphone unavailable");
++            return pressed_again(pdMS_TO_TICKS(1000));
++        }
++        mic_on = true;
++        voice_wake_resume();   // a fresh detector and a settle after whatever ran before
++    }
++    int peak = 0;
++    size_t got = voice_board_mic_read(chunk, CAPTURE_CHUNK, &peak);
++    // The mute switch is read after the capture and before anything is
++    // handed on, as in a turn: a chunk captured while it went on is dropped.
++    if (got && !voice_board_muted()) voice_wake_feed(chunk, got);
++    bool press = pressed_again(got ? 0 : pdMS_TO_TICKS(20));
++    bool wake = !press && voice_wake_take();
++    if (press || wake) {
++        voice_board_mic_stop();
++        mic_on = false;
++    }
++    if (wake) {
++        ESP_LOGI(TAG, "wake word: calling Muse");
++        run_call();
++        return false;
++    }
++    return press;
++}
++#endif
++
+ static void voice_task(void *arg) {
+     if (voice_board_init() != ESP_OK || voice_player_init() != ESP_OK) {
+         ESP_LOGE(TAG, "audio hardware unavailable; voice chat disabled");
+@@ -587,6 +637,8 @@ static void voice_task(void *arg) {
+         }
+         ring_update();
+         if (!pressed_again(pdMS_TO_TICKS(100))) continue;
++#elif CONFIG_VOICE_PE_WAKE_WORD
++        if (!idle_listen()) continue;
+ #else
+         if (!pressed_again(portMAX_DELAY)) continue;
+ #endif
+@@ -611,6 +663,9 @@ void voice_init(void) {
+         return;
+     }
+     button_set_press_cb(on_press);
++#if CONFIG_VOICE_PE_WAKE_WORD
++    voice_wake_start_later();
++#endif
+ }
+ 
+ // The bench volume (bench and test mutes are RAM-only), on the USB console (sdk_token_console.c): vol=N sets the speaker
+diff --git a/esp32/main/voice_wake.c b/esp32/main/voice_wake.c
+new file mode 100644
+index 0000000..48c5c6f
+--- /dev/null
++++ b/esp32/main/voice_wake.c
+@@ -0,0 +1,261 @@
++/*
++ * Copyright 2026 the muse-voice authors. Adapted in part from the StackChan
++ * K151 Muse port's muse_wake.c (Copyright 2026 its authors, Apache-2.0).
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#include "voice_wake.h"
++
++#include <math.h>
++#include <stdatomic.h>
++#include <string.h>
++
++#include "esp_heap_caps.h"
++#include "esp_log.h"
++#include "esp_timer.h"
++#include "esp_wn_iface.h"
++#include "esp_wn_models.h"
++#include "freertos/FreeRTOS.h"
++#include "freertos/idf_additions.h"
++#include "freertos/stream_buffer.h"
++#include "freertos/task.h"
++#include "model_path.h"
++#include "sdkconfig.h"
++
++#include "muse_voice_call.h"
++#include "noise_control.h"
++
++static const char *TAG = "link.wake";
++
++#define WAKE_RATE         16000
++#define WAKE_RING_SAMPLES 8000      // 500 ms of 16 kHz mono
++#define WAKE_DEBOUNCE_US  1500000   // one word lasts about a second: count it once
++#define WAKE_SETTLE_US    300000    // after a turn or the mute switch
++#define WAKE_LEVEL_US     5000000   // the feed level line
++// The XMOS AGC channel already sits near speech level, unlike StackChan's
++// codec at 30 dB of gain (which shifted right by 1): start unshifted and
++// tune from the "feed:" line (the recogniser wants roughly -20 dBFS speech).
++#define WAKE_GAIN_SHIFT 0
++#define VOICE_WAKE_MAX_CHUNK 320   // the voice task's 20 ms chunk
++
++#if CONFIG_VOICE_PE_WAKE_DET_MODE_90
++#define WAKE_DET_MODE DET_MODE_90
++#else
++#define WAKE_DET_MODE DET_MODE_95
++#endif
++
++static const esp_wn_iface_t *s_iface;
++static model_iface_data_t *s_data;
++static StreamBufferHandle_t s_ring;
++static int s_chunk;
++static atomic_bool s_ready;
++static atomic_bool s_hit;
++static atomic_bool s_reset;
++static atomic_uint s_hits;
++static atomic_uint s_dropped;
++
++static void log_mem(const char *step) {
++    ESP_LOGI(TAG, "%s: int %u (block %u), psram %u", step,
++             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
++             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
++             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
++}
++
++void voice_wake_feed(const int16_t *pcm, size_t frames) {
++    if (!atomic_load(&s_ready)) return;
++#if WAKE_GAIN_SHIFT
++    static int16_t shifted[VOICE_WAKE_MAX_CHUNK];
++    if (frames > VOICE_WAKE_MAX_CHUNK) frames = VOICE_WAKE_MAX_CHUNK;
++    for (size_t i = 0; i < frames; i++) shifted[i] = (int16_t)(pcm[i] >> WAKE_GAIN_SHIFT);
++    pcm = shifted;
++#endif
++    size_t bytes = frames * sizeof(int16_t);
++    if (xStreamBufferSend(s_ring, pcm, bytes, 0) != bytes) atomic_fetch_add(&s_dropped, 1);
++}
++
++bool voice_wake_take(void) {
++    return atomic_exchange(&s_hit, false);
++}
++
++void voice_wake_resume(void) {
++    atomic_store(&s_hit, false);
++    atomic_store(&s_reset, true);
++}
++
++bool voice_wake_ready(void) {
++    return atomic_load(&s_ready);
++}
++
++uint32_t voice_wake_hits(void) {
++    return atomic_load(&s_hits);
++}
++
++static void wake_task(void *arg) {
++    (void)arg;
++    const size_t bytes = (size_t)s_chunk * sizeof(int16_t);
++    int16_t *buf = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM);
++    if (!buf) {
++        ESP_LOGE(TAG, "no PSRAM for the feed buffer");
++        vTaskDelete(NULL);
++        return;
++    }
++    int64_t last_level_us = 0, last_hit_us = 0, settle_until = 0;
++    float loudest_db = -120.0f;
++    int loudest_peak = 0;
++    uint32_t chunks = 0;
++    for (;;) {
++        size_t got = 0;
++        while (got < bytes) {
++            got += xStreamBufferReceive(s_ring, (uint8_t *)buf + got, bytes - got, portMAX_DELAY);
++        }
++        int64_t now = esp_timer_get_time();
++        if (atomic_exchange(&s_reset, false)) {
++            // Back from a turn, a call or the mute switch: what's in the
++            // ring is from before, and the detector may hold half a word.
++            s_iface->clean(s_data);
++            settle_until = now + WAKE_SETTLE_US;
++            continue;
++        }
++        if (now < settle_until) continue;
++
++        int64_t sum = 0;
++        int peak = 0;
++        for (int i = 0; i < s_chunk; i++) {
++            sum += (int32_t)buf[i] * buf[i];
++            int mag = buf[i] < 0 ? -buf[i] : buf[i];
++            if (mag > peak) peak = mag;
++        }
++        float db = 20.0f * log10f(sqrtf((float)sum / (float)s_chunk) / 32768.0f + 1e-9f);
++        if (db > loudest_db) loudest_db = db;
++        if (peak > loudest_peak) loudest_peak = peak;
++        chunks++;
++        if (now - last_level_us > WAKE_LEVEL_US) {
++            ESP_LOGI(TAG, "feed: loudest %.1f dBFS, peak %d, %u chunks, wk=%u, dropped %u", loudest_db,
++                     loudest_peak, (unsigned)chunks, (unsigned)atomic_load(&s_hits),
++                     (unsigned)atomic_load(&s_dropped));
++            last_level_us = now;
++            loudest_db = -120.0f;
++            loudest_peak = 0;
++            chunks = 0;
++        }
++
++        wakenet_state_t state = s_iface->detect(s_data, buf);
++        if (state == WAKENET_DETECTED && now - last_hit_us > WAKE_DEBOUNCE_US) {
++            last_hit_us = now;
++            atomic_fetch_add(&s_hits, 1);
++            char *word = s_iface->get_word_name(s_data, 1);   // WakeNet10 words start at 1
++            ESP_LOGI(TAG, "wake word heard: %s (%.1f dBFS, peak %d), wk=%u", word ? word : "?", db, peak,
++                     (unsigned)atomic_load(&s_hits));
++            s_iface->clean(s_data);
++            atomic_store(&s_hit, true);
++        }
++    }
++}
++
++// Loads the model. Runs on its own task with an internal stack: the cache
++// freeze in esp_srmodel_init asserts on a PSRAM stack.
++static void wake_init_task(void *arg) {
++    (void)arg;
++    log_mem("before model init");
++    // ESP-SR's libraries allocate with plain malloc(), and below
++    // CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL (16 KB) that lands in internal RAM:
++    // creating WakeNet took 16 KB of it and cut the largest block from 23 KB
++    // to 11 KB, under the 12 KB stack a Noise session task (re)start needs.
++    // Send every malloc to PSRAM while the engine is built, then restore.
++    heap_caps_malloc_extmem_enable(0);
++    srmodel_list_t *models = esp_srmodel_init("model");
++    if (!models || models->num <= 0) {
++        heap_caps_malloc_extmem_enable(CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL);
++        ESP_LOGW(TAG, "no model partition, or it holds no model: wake word off");
++        vTaskDelete(NULL);
++        return;
++    }
++    for (int i = 0; i < models->num; i++) ESP_LOGI(TAG, "model: %s", models->model_name[i]);
++    char *name = esp_srmodel_filter(models, ESP_WN_PREFIX, NULL);
++    s_iface = name ? esp_wn_handle_from_name(name) : NULL;
++    if (!s_iface) {
++        heap_caps_malloc_extmem_enable(CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL);
++        ESP_LOGE(TAG, "no wake word model in the partition: wake word off");
++        vTaskDelete(NULL);
++        return;
++    }
++    s_data = s_iface->create(name, WAKE_DET_MODE);
++    heap_caps_malloc_extmem_enable(CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL);
++    log_mem("after wakenet create");
++    if (!s_data) {
++        ESP_LOGE(TAG, "could not create %s: wake word off", name);
++        vTaskDelete(NULL);
++        return;
++    }
++    if (s_iface->get_samp_rate(s_data) != WAKE_RATE || s_iface->get_channel_num(s_data) != 1) {
++        ESP_LOGE(TAG, "%s is not 16 kHz mono: wake word off", name);
++        s_iface->destroy(s_data);
++        vTaskDelete(NULL);
++        return;
++    }
++    s_chunk = s_iface->get_samp_chunksize(s_data);
++    int words = s_iface->get_word_num ? s_iface->get_word_num(s_data) : 0;
++    for (int i = 1; i <= words; i++) ESP_LOGI(TAG, "word %d: %s", i, s_iface->get_word_name(s_data, i));
++
++    // Both in PSRAM: internal RAM is what the session and the call need.
++    uint8_t *ring_mem = heap_caps_malloc(WAKE_RING_SAMPLES * sizeof(int16_t) + 1, MALLOC_CAP_SPIRAM);
++    StaticStreamBuffer_t *ring_ctl = heap_caps_malloc(sizeof(*ring_ctl), MALLOC_CAP_SPIRAM);
++    s_ring = ring_mem && ring_ctl
++                 ? xStreamBufferCreateStatic(WAKE_RING_SAMPLES * sizeof(int16_t), sizeof(int16_t), ring_mem, ring_ctl)
++                 : NULL;
++    if (!s_ring) {
++        ESP_LOGE(TAG, "no PSRAM for the ring: wake word off");
++        vTaskDelete(NULL);
++        return;
++    }
++    if (xTaskCreatePinnedToCoreWithCaps(wake_task, "wake", 4096, NULL, 4, NULL, 1, MALLOC_CAP_SPIRAM) != pdPASS) {
++        ESP_LOGE(TAG, "no wake task: wake word off");
++        vTaskDelete(NULL);
++        return;
++    }
++    atomic_store(&s_reset, true);
++    atomic_store(&s_ready, true);
++    ESP_LOGI(TAG, "%s ready (%s): %d samples per detect (%d ms)", name,
++             WAKE_DET_MODE == DET_MODE_90 ? "DET_MODE_90" : "DET_MODE_95", s_chunk, s_chunk * 1000 / WAKE_RATE);
++    log_mem("wake word ready");
++    vTaskDelete(NULL);
++}
++
++// Waits for Muse before loading the model, for as long as it takes: the
++// session's setup needs the internal RAM first (StackChan's lesson: a bounded
++// wait left the wake word off for a whole boot after a slow router). Both
++// sessions: Link's control connection (its 12 KB task stack) and Muse's voice
++// session; the first was missing at 4 s on the first try, which loaded the
++// model before Link's task could start.
++static void wake_waiter(void *arg) {
++    (void)arg;
++    for (unsigned i = 1;; i++) {
++        if (noise_ctrl_is_connected() && muse_voice_call_ready()) {
++            ESP_LOGI(TAG, "Muse is reachable: loading the wake word");
++            if (xTaskCreatePinnedToCore(wake_init_task, "wake_init", 4096, NULL, 3, NULL, 1) != pdPASS) {
++                ESP_LOGE(TAG, "no init task: wake word off");
++            }
++            vTaskDelete(NULL);
++            return;
++        }
++        if (i % 120 == 0) ESP_LOGW(TAG, "Muse not reachable yet; wake word still waiting");
++        vTaskDelay(pdMS_TO_TICKS(500));
++    }
++}
++
++void voice_wake_start_later(void) {
++    if (xTaskCreatePinnedToCore(wake_waiter, "wake_wait", 2048, NULL, 3, NULL, 1) != pdPASS) {
++        ESP_LOGE(TAG, "no waiter task: wake word off");
++    }
++}
+diff --git a/esp32/main/voice_wake.h b/esp32/main/voice_wake.h
+new file mode 100644
+index 0000000..659abac
+--- /dev/null
++++ b/esp32/main/voice_wake.h
+@@ -0,0 +1,60 @@
++/*
++ * Copyright 2026 the muse-voice authors. Adapted in part from the StackChan
++ * K151 Muse port's muse_wake.c (Copyright 2026 its authors, Apache-2.0).
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// "Hey Muse" on the Voice PE (CONFIG_VOICE_PE_WAKE_WORD): ESP-SR WakeNet on
++// its own task, fed by the voice task's idle capture. Adapted from the
++// StackChan K151 port's muse_wake.c (Apache-2.0).
++//
++// The voice task owns the microphone. While idle it reads 20 ms chunks and
++// hands each to voice_wake_feed(), which only copies into a PSRAM ring and
++// never blocks; the wake task runs the detector and raises a flag the voice
++// task polls with voice_wake_take(). Outside idle (a note, a call, the mute
++// switch) nothing is fed, and voice_wake_resume() drops the detector's state
++// and a short settle before listening again, so the end of Muse's own voice
++// can't wake it.
++#pragma once
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++// Starts the engine once Muse is reachable (the model and its task cost
++// internal RAM that the session's setup needs first). Returns at once.
++void voice_wake_start_later(void);
++
++// True once the model is loaded and the wake task runs.
++bool voice_wake_ready(void);
++
++// Voice task, idle only: one chunk of 16 kHz mono PCM16. Copies and returns.
++void voice_wake_feed(const int16_t *pcm, size_t frames);
++
++// Voice task: was the wake word heard since the last call? Clears it.
++bool voice_wake_take(void);
++
++// Voice task, on going back to idle listening: forget partial detections and
++// skip a short settle.
++void voice_wake_resume(void);
++
++uint32_t voice_wake_hits(void);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/esp32/partitions_voice_pe.csv b/esp32/partitions_voice_pe.csv
+new file mode 100644
+index 0000000..cf717f6
+--- /dev/null
++++ b/esp32/partitions_voice_pe.csv
+@@ -0,0 +1,29 @@
++# Copyright (c) Meta Platforms, Inc. and affiliates.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++# Name,    Type, SubType, Offset,   Size,    Flags
++# The Voice PE with the "Hey Muse" wake word (CONFIG_VOICE_PE_WAKE_WORD):
++# partitions.csv, unchanged, plus a 2 MB "model" partition for the ESP-SR
++# model image in the 16 MB flash's free space above prod_bak. Nothing below
++# moves, but changing the table is a full re-flash, not an OTA update.
++# Selected by the Voice PE wake-word overlay only: 0x830000 is past the end of
++# the 8 MB boards that share partitions.csv.
++nvs,       data, nvs,     0x11000,  0x6000,
++otadata,   data, ota,     0x17000,  0x2000,
++phy_init,  data, phy,     0x19000,  0x1000,
++ota_0,     app,  ota_0,   0x20000,  2M,
++ota_1,     app,  ota_1,   0x220000, 2M,
++prod_data, data, 0x40,    0x420000, 0x1000,
++prod_bak,  data, 0x41,    0x421000, 0x1000,
++model,     data, spiffs,  0x830000, 2M,
