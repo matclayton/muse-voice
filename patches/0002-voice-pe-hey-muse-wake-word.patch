@@ -13,10 +13,10 @@ index 8193b55..a9b7cf5 100644
  endif()
  
 diff --git a/esp32/main/Kconfig.projbuild b/esp32/main/Kconfig.projbuild
-index be27bc8..9cbec90 100644
+index be27bc8..eb7533f 100644
 --- a/esp32/main/Kconfig.projbuild
 +++ b/esp32/main/Kconfig.projbuild
-@@ -798,6 +798,27 @@ menu "ESP32 Device SDK"
+@@ -798,6 +798,38 @@ menu "ESP32 Device SDK"
  
      endchoice
  
@@ -40,6 +40,17 @@ index be27bc8..9cbec90 100644
 +        help
 +            DET_MODE_90 instead of DET_MODE_95: fewer false wakes from TV or
 +            talk, at the cost of more misses.
++
++    config VOICE_PE_WAKE_THRESHOLD
++        int "Voice PE wake word: detection threshold x1000 (0 = the mode's own)"
++        depends on VOICE_PE_WAKE_WORD
++        range 0 9999
++        default 0
++        help
++            Overrides the WakeNet threshold (set_det_threshold, 0.4 to
++            0.9999, given here times 1000: 950 is 0.95). Higher means fewer
++            false wakes ("Hey Music") and more misses. 0 keeps the
++            detection mode's own; the boot log prints it.
 +
      config HOMEHUB_SENSECAP_SENSORS
          bool "SenseCAP Indicator air sensors (sensors.read)"
@@ -150,10 +161,10 @@ index 25efd2e..b3a3e70 100644
  // The bench volume (bench and test mutes are RAM-only), on the USB console (sdk_token_console.c): vol=N sets the speaker
 diff --git a/esp32/main/voice_wake.c b/esp32/main/voice_wake.c
 new file mode 100644
-index 0000000..48c5c6f
+index 0000000..4cd61dd
 --- /dev/null
 +++ b/esp32/main/voice_wake.c
-@@ -0,0 +1,261 @@
+@@ -0,0 +1,270 @@
 +/*
 + * Copyright 2026 the muse-voice authors. Adapted in part from the StackChan
 + * K151 Muse port's muse_wake.c (Copyright 2026 its authors, Apache-2.0).
@@ -359,6 +370,15 @@ index 0000000..48c5c6f
 +        s_iface->destroy(s_data);
 +        vTaskDelete(NULL);
 +        return;
++    }
++#if CONFIG_VOICE_PE_WAKE_THRESHOLD > 0
++    if (!s_iface->set_det_threshold ||
++        !s_iface->set_det_threshold(s_data, CONFIG_VOICE_PE_WAKE_THRESHOLD / 1000.0f, 1)) {
++        ESP_LOGW(TAG, "threshold %d/1000 not accepted", CONFIG_VOICE_PE_WAKE_THRESHOLD);
++    }
++#endif
++    if (s_iface->get_det_threshold) {
++        ESP_LOGI(TAG, "threshold %.4f", s_iface->get_det_threshold(s_data, 1));
 +    }
 +    s_chunk = s_iface->get_samp_chunksize(s_data);
 +    int words = s_iface->get_word_num ? s_iface->get_word_num(s_data) : 0;

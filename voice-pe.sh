@@ -5,17 +5,26 @@
 #   ./voice-pe.sh flash   [PORT]
 #   ./voice-pe.sh monitor [PORT]
 #   ./voice-pe.sh flash-monitor [PORT]
+#   ./voice-pe.sh save-patch      # SDK edits -> patches/0002 (see below)
 #
 # Reads the Muse SDK token from .sdk-token (gitignored) and writes it into the
 # build directory's sdkconfig. The token is never printed.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
-SDK="$ROOT/muse-gadget-sdk/esp32"
+SDK_REPO="$ROOT/muse-gadget-sdk"
+SDK="$SDK_REPO/esp32"
 BOARD=home-assistant-voice
 BUILD_DIR="$SDK/build-$BOARD"
+OVERLAY="$ROOT/sdkconfig.voice-pe"
+WAKE_PATCH="$ROOT/patches/0002-voice-pe-hey-muse-wake-word.patch"
 ACTION="${1:-build}"
 PORT="${2:-}"
+
+# The same settings as the SDK's tools/board.sh home-assistant-voice, plus our
+# overlay as the last defaults file.
+TARGET=esp32s3
+DEFAULTS="sdkconfig.defaults;devices/sdkconfig.$BOARD;$OVERLAY"
 
 # ESP-IDF v6.0.3 was installed with Python 3.12; the system python3 is newer.
 export PATH="/opt/homebrew/opt/python@3.12/libexec/bin:$PATH"
@@ -23,28 +32,61 @@ IDF_DIR="${IDF_PATH:-$HOME/esp/esp-idf-v6.0.3}"
 # shellcheck disable=SC1091
 . "$IDF_DIR/export.sh" >/dev/null
 
+# save-patch: rewrite the wake-word patch from the SDK's working tree, as the
+# difference from the pinned commit plus every earlier patch. Run it after
+# editing the SDK's files, before building.
+if [ "$ACTION" = save-patch ]; then
+  idx="$(mktemp)"
+  trap 'rm -f "$idx"' EXIT
+  rm -f "$idx"
+  export GIT_INDEX_FILE="$idx"
+  git -C "$SDK_REPO" read-tree HEAD
+  for p in "$ROOT"/patches/*.patch; do
+    [ "$p" = "$WAKE_PATCH" ] || git -C "$SDK_REPO" apply --cached "$p"
+  done
+  git -C "$SDK_REPO" add -N esp32/main/voice_wake.c esp32/main/voice_wake.h esp32/partitions_voice_pe.csv
+  git -C "$SDK_REPO" diff -- esp32 > "$WAKE_PATCH"
+  echo "saved $(basename "$WAKE_PATCH")"
+  exit 0
+fi
+
 # Our patches on top of the pinned SDK (patches/*.patch, in order). Skip any
-# already applied; stop if one no longer applies (the SDK moved).
+# already applied; stop if one no longer applies (the SDK moved, or the SDK's
+# files were edited without ./voice-pe.sh save-patch).
 for p in "$ROOT"/patches/*.patch; do
   [ -e "$p" ] || continue
-  if git -C "$ROOT/muse-gadget-sdk" apply --reverse --check "$p" 2>/dev/null; then
+  if git -C "$SDK_REPO" apply --reverse --check "$p" 2>/dev/null; then
     continue
   fi
-  git -C "$ROOT/muse-gadget-sdk" apply "$p" || { echo "error: $(basename "$p") does not apply" >&2; exit 1; }
+  git -C "$SDK_REPO" apply "$p" || {
+    echo "error: $(basename "$p") does not apply (edited the SDK? run ./voice-pe.sh save-patch)" >&2
+    exit 1
+  }
   echo "patch applied: $(basename "$p")"
 done
 
 if [ "$ACTION" = build ] || [ ! -f "$BUILD_DIR/sdkconfig" ]; then
   TOKEN_FILE="$ROOT/.sdk-token"
   [ -f "$TOKEN_FILE" ] || { echo "error: $TOKEN_FILE missing" >&2; exit 1; }
+  mkdir -p "$BUILD_DIR"
+  touch "$BUILD_DIR/sdkconfig"
 
-  # Generate sdkconfig from the board's defaults on first use.
-  if [ ! -f "$BUILD_DIR/sdkconfig" ]; then
-    (cd "$SDK" && idf.py -B "$BUILD_DIR" -DIDF_TARGET=esp32s3 \
-      -DSDKCONFIG="$BUILD_DIR/sdkconfig" \
-      -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;devices/sdkconfig.$BOARD" \
-      reconfigure >/dev/null)
-  fi
+  # Our overlay is the last defaults file, but defaults only fill in what the
+  # sdkconfig lacks, so drop its keys from the sdkconfig first: the overlay
+  # then always wins. (Rewriting the values in the sdkconfig instead didn't
+  # hold: a dependency change re-runs configuration, which reset options that
+  # depend on symbols from other components to their defaults.)
+  python3 - "$OVERLAY" "$BUILD_DIR/sdkconfig" <<'PY'
+import re, sys
+overlay, path = sys.argv[1], sys.argv[2]
+keys = [m.group(1) for raw in open(overlay)
+        if (m := re.match(r'^(CONFIG_[A-Z0-9_]+)=', raw.strip()))]
+cfg = open(path).read()
+for key in keys:
+    cfg = re.sub(rf'^(# )?{key}(=.*| is not set)\n', '', cfg, flags=re.M)
+    print(f"overlay: {key}")
+open(path, "w").write(cfg)
+PY
 
   # Inject the token without echoing it.
   python3 - "$TOKEN_FILE" "$BUILD_DIR/sdkconfig" <<'PY'
@@ -60,24 +102,31 @@ if n == 0:
 open(path, "w").write(cfg)
 print(f"sdk token set: len={len(tok)} sha256={hashlib.sha256(tok.encode()).hexdigest()[:8]}")
 PY
+fi
 
-  # Apply our overlay (sdkconfig.voice-pe) on top of the SDK's board config.
-  python3 - "$ROOT/sdkconfig.voice-pe" "$BUILD_DIR/sdkconfig" <<'PY'
-import re, sys
-overlay, path = sys.argv[1], sys.argv[2]
-cfg = open(path).read()
-for raw in open(overlay):
-    m = re.match(r'^(CONFIG_[A-Z0-9_]+)=(.*)$', raw.strip())
-    if not m:
-        continue
-    key, line = m.group(1), raw.strip()
-    cfg, n = re.subn(rf'^(# )?{key}(=.*| is not set)$', line, cfg, flags=re.M)
-    if n == 0:
-        cfg += line + "\n"
-    print(f"overlay: {line}")
-open(path, "w").write(cfg)
-PY
+case "$ACTION" in
+  build)         IDF_ACTIONS=(build) ;;
+  flash)         IDF_ACTIONS=(flash) ;;
+  monitor)       IDF_ACTIONS=(monitor) ;;
+  flash-monitor) IDF_ACTIONS=(flash monitor) ;;
+  *) echo "error: unknown action '$ACTION'" >&2; exit 2 ;;
+esac
+
+PORT_ARGS=()
+if [ "$ACTION" != build ]; then
+  if [ -z "$PORT" ]; then
+    FOUND=(/dev/cu.usbmodem*)
+    [ "${#FOUND[@]}" -eq 1 ] && [ -e "${FOUND[0]}" ] || {
+      echo "error: pass the port; found: ${FOUND[*]}" >&2; exit 1; }
+    PORT="${FOUND[0]}"
+  fi
+  echo ">> $BOARD on $PORT"
+  PORT_ARGS=(-p "$PORT")
 fi
 
 cd "$SDK"
-exec tools/board.sh "$BOARD" "$ACTION" ${PORT:+"$PORT"}
+exec idf.py -B "$BUILD_DIR" \
+  -DIDF_TARGET="$TARGET" \
+  -DSDKCONFIG="$BUILD_DIR/sdkconfig" \
+  -DSDKCONFIG_DEFAULTS="$DEFAULTS" \
+  ${PORT_ARGS[@]+"${PORT_ARGS[@]}"} "${IDF_ACTIONS[@]}"
