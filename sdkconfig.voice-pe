@@ -1,6 +1,7 @@
 # Our settings on top of the SDK's devices/sdkconfig.home-assistant-voice.
-# voice-pe.sh applies each CONFIG_ line to the build's sdkconfig before
-# building. Keep secrets out of this file (the token lives in .sdk-token).
+# voice-pe.sh passes this file to idf.py as the last SDKCONFIG_DEFAULTS file
+# (after removing these keys from the build's sdkconfig, so they always win).
+# Keep secrets out of this file (the token lives in .sdk-token).
 
 # Live voice calls: tap the centre button to call Muse, who answers through
 # the speaker. Full duplex on this board (MUSE_REALTIME_VOICE_AEC_DUPLEX
@@ -8,16 +9,30 @@
 # the SDK. Required for spoken replies to a wake word (BUILD_PLAN.md step 2).
 CONFIG_MUSE_REALTIME_VOICE=y
 
-# "Hey Muse" wake word (BUILD_PLAN.md steps 3-6): ESP-SR WakeNet while idle,
-# a live call on a hit. Its model image goes in the "model" partition, so
-# this build uses the Voice PE table with that partition added.
+# "Hey Muse" wake word (BUILD_PLAN.md steps 3-6): listening while idle, a
+# live call on a hit.
 CONFIG_VOICE_PE_WAKE_WORD=y
-CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions_voice_pe.csv"
-# The "Hi/Hey Muse" WakeNet10 model, packed into the model partition.
-CONFIG_SR_WN_WN10_HIMUSE=y
 
-# ESP-SR/esp-dl link ~19 KB of static data and IRAM code into internal SRAM,
-# which on the S3 is shared with the heap: with the wake word the largest free
+# The engine: the SDK's own muse_wakeword runner. ESP-SR WakeNet10
+# (wn10_himuse) took "Hey Music" even at DET_MODE_90 and missed "Hey Muse"
+# with the TV on; muse_wakeword's model card measures exactly those (5.7% of
+# near-miss phrases at Default). Its model is in the app image, so the stock
+# partition table. To go back to WakeNet: VOICE_PE_WAKE_ENGINE_WAKENET=y,
+# PARTITION_TABLE_CUSTOM_FILENAME="partitions_voice_pe.csv",
+# SR_WN_WN10_HIMUSE=y and optionally VOICE_PE_WAKE_DET_MODE_90=y.
+CONFIG_VOICE_PE_WAKE_ENGINE_MUSE=y
+CONFIG_VOICE_PE_WAKE_SENSITIVITY_DEFAULT=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+# As the SDK's devices/sdkconfig.muse-wakeword: ExecuTorch at the project's
+# -O2 (its -Os makes inference ~40% slower), its own logging off (the
+# runner's errors still reach the console), the model's weights read from
+# flash rather than copied into PSRAM.
+CONFIG_ET_OPTIMIZE_SIZE=n
+CONFIG_ET_ENABLE_LOGGING=n
+CONFIG_ESPNN_DELEGATE_CONSTANTS_TO_PSRAM=n
+
+# A wake word engine links static data and IRAM code into internal SRAM,
+# which on the S3 is shared with the heap: with WakeNet the largest free
 # block fell to 7 KB, under the 12 KB a Noise session task needs to restart.
 # Keep the Wi-Fi and lwIP hot paths in flash instead, as the SDK's own
 # devices/sdkconfig.muse does for its S3 boards; a voice call's few hundred
@@ -26,6 +41,3 @@ CONFIG_ESP_WIFI_IRAM_OPT=n
 CONFIG_ESP_WIFI_RX_IRAM_OPT=n
 CONFIG_LWIP_IRAM_OPTIMIZATION=n
 CONFIG_LWIP_EXTRA_IRAM_OPTIMIZATION=n
-# "Hey Music" woke it on DET_MODE_95: use the stricter mode. Finer steps:
-# CONFIG_VOICE_PE_WAKE_THRESHOLD (x1000; the boot log prints the threshold).
-CONFIG_VOICE_PE_WAKE_DET_MODE_90=y
