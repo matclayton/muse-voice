@@ -36,17 +36,31 @@ IDF_DIR="${IDF_PATH:-$HOME/esp/esp-idf-v6.0.3}"
 # difference from the pinned commit plus every earlier patch. Run it after
 # editing the SDK's files, before building.
 if [ "$ACTION" = save-patch ]; then
+  # The last patch, or a new one named as the second argument (e.g.
+  # 0004-something.patch). It gets everything the patches before it don't
+  # have, so only the last patch can be rewritten this way.
+  shopt -s nullglob
+  all=("$ROOT"/patches/*.patch)
+  if [ -n "$PORT" ]; then
+    target="$ROOT/patches/$(basename "$PORT")"
+  else
+    target="${all[${#all[@]}-1]}"
+  fi
   idx="$(mktemp)"
   trap 'rm -f "$idx"' EXIT
   rm -f "$idx"
   export GIT_INDEX_FILE="$idx"
   git -C "$SDK_REPO" read-tree HEAD
-  for p in "$ROOT"/patches/*.patch; do
-    [ "$p" = "$WAKE_PATCH" ] || git -C "$SDK_REPO" apply --cached "$p"
+  for p in "${all[@]}"; do
+    [[ "$(basename "$p")" < "$(basename "$target")" ]] || continue
+    git -C "$SDK_REPO" apply --cached "$p"
   done
-  git -C "$SDK_REPO" add -N esp32/main/voice_wake.c esp32/main/voice_wake.h esp32/partitions_voice_pe.csv
-  git -C "$SDK_REPO" diff -- esp32 > "$WAKE_PATCH"
-  echo "saved $(basename "$WAKE_PATCH")"
+  # New files, so the diff shows them.
+  git -C "$SDK_REPO" ls-files --others --exclude-standard -- esp32 |
+    { grep -v '^esp32/build-\|^esp32/managed_components/\|^esp32/dependencies.lock' || true; } |
+    while read -r f; do git -C "$SDK_REPO" add -N -- "$f"; done
+  git -C "$SDK_REPO" diff -- esp32 > "$target"
+  echo "saved $(basename "$target")"
   exit 0
 fi
 

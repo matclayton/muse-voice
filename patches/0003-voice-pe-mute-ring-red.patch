@@ -1,0 +1,85 @@
+diff --git a/esp32/main/led_status.c b/esp32/main/led_status.c
+index dd4cd4f..2492200 100644
+--- a/esp32/main/led_status.c
++++ b/esp32/main/led_status.c
+@@ -330,6 +330,11 @@ static float s_level = 0;
+ static int s_volume = 0;
+ static int64_t s_volume_until = 0;
+ #endif
++#if CONFIG_HOMEHUB_VOICE && CONFIG_HOMEHUB_LED_BACKEND_VOICE_RING
++// The Voice PE's mute switch (led_status_set_muted): steady red where the
++// connected ring would be. Read by the LED task without the mutex (a flag).
++static volatile bool s_muted = false;
++#endif
+ 
+ typedef struct {
+     uint8_t r, g, b;
+@@ -468,6 +473,16 @@ static void led_hw_set_color(rgb_t c) {
+ 
+ // Connected: green for a moment, then dark until something happens.
+ static void led_hw_set_connected(void) {
++#if CONFIG_HOMEHUB_VOICE && CONFIG_HOMEHUB_LED_BACKEND_VOICE_RING
++    // Muted: steady red at half brightness (blinking red is the error
++    // state), only here, where the ring is otherwise green then dark: the
++    // voice states and the volume are drawn before it, and setup, pairing
++    // confirmation and reconnecting are other states with their own colours.
++    if (s_muted) {
++        ring_fill((rgb_t){40, 0, 0});
++        return;
++    }
++#endif
+     ring_fill(s_connected_frames * 200 < RING_CONNECTED_MS ? COLOR_GREEN : COLOR_OFF);
+     if (s_connected_frames * 200 < RING_CONNECTED_MS) s_connected_frames++;
+ }
+@@ -1677,6 +1692,15 @@ void led_status_show_volume(int percent) {
+     xSemaphoreGive(s_mutex);
+     if (s_task) xTaskNotifyGive(s_task);
+ }
++
++void led_status_set_muted(bool muted) {
++#if CONFIG_HOMEHUB_LED_BACKEND_VOICE_RING
++    s_muted = muted;
++    if (s_task) xTaskNotifyGive(s_task);
++#else
++    (void)muted;
++#endif
++}
+ #endif
+ 
+ bool led_status_display_info(int *width, int *height) {
+diff --git a/esp32/main/led_status.h b/esp32/main/led_status.h
+index 5730fd0..f8f4aa9 100644
+--- a/esp32/main/led_status.h
++++ b/esp32/main/led_status.h
+@@ -92,6 +92,9 @@ void led_status_set_level(float level);
+ // Show the speaker volume (0 to 100) on the ring for a moment, over whatever
+ // it shows.
+ void led_status_show_volume(int percent);
++// The mute switch: steady red on the Voice PE's ring while idle and connected.
++// Other backends ignore it.
++void led_status_set_muted(bool muted);
+ 
+ // The bench switch is on for the connected central (bench.out=1, the
+ // USB console's or the Nordic UART's): while on, screenless boards' "Bench"
+diff --git a/esp32/main/voice.c b/esp32/main/voice.c
+index b3a3e70..3c4ab09 100644
+--- a/esp32/main/voice.c
++++ b/esp32/main/voice.c
+@@ -115,8 +115,17 @@ static void apply_volume(int volume) {
+ // writes NVS.
+ static void dial_task(void *arg) {
+     int64_t save_at = 0;
++    int muted = -1;   // unknown: the first pass tells the ring
+     for (;;) {
+         vTaskDelay(pdMS_TO_TICKS(DIAL_POLL_MS));
++        // The mute switch, for the ring (red while muted). The mic paths read
++        // the switch themselves; this only shows it.
++        int now_muted = voice_board_muted();
++        if (now_muted != muted) {
++            if (muted >= 0) ESP_LOGI(TAG, "mute switch %s", now_muted ? "on" : "off");
++            muted = now_muted;
++            led_status_set_muted(muted);
++        }
+         int steps = voice_board_dial_steps();
+         if (steps) {
+             atomic_store(&s_vol_ram, false);   // the user's own turn: saved below
