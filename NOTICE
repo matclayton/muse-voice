@@ -1,0 +1,36 @@
+Muse on the Home Assistant Voice Preview Edition
+Copyright 2026 the muse-voice authors
+
+This project is licensed under the Apache License, Version 2.0 (LICENSE).
+
+It patches the Muse Gadget SDK
+(https://github.com/facebookincubator/muse-gadget-sdk), Copyright (c) Meta
+Platforms, Inc. and affiliates, licensed under the Apache License, Version 2.0.
+The SDK is included as a git submodule, not redistributed in this repository.
+Files our patches modify keep their original copyright headers; files they add
+carry this project's.
+
+main/voice_wake.c and main/voice_wake.h (added by patches/0002) are adapted in
+part from the StackChan K151 Muse port's muse_wake.c, from "StackChan × Muse —
+wake word edition" (https://github.com/xqq52111-max/stackchan-muse-wake),
+Copyright 2026 the StackChan-Muse contributors, licensed under the Apache
+License, Version 2.0. That work is itself a patch against StackChan-Muse
+(https://github.com/WillLingCom/StackChan-Muse), derived from the Muse Gadget
+SDK.
+
+Third-party components the build pulls in, not covered by this licence and
+under their own terms:
+
+- The "Hey Muse" model (components/muse_wakeword/models/hey_muse.pte) and its
+  runner are part of the Muse Gadget SDK; its model card and training-data
+  attribution are in that directory.
+- pytorch/executorch, espressif/esp-nn and esphome/esp-micro-speech-features,
+  downloaded by the ESP-IDF component manager for the default wake word engine.
+- espressif/esp-sr, including the WakeNet10 model wn10_himuse, downloaded only
+  when the optional WakeNet engine is selected.
+- ESP-IDF (Espressif Systems).
+
+Muse is a product of Meta Platforms, Inc. Home Assistant and the Voice Preview
+Edition are products of the Open Home Foundation and Nabu Casa. This project is
+not affiliated with, endorsed by, or supported by Meta, Nabu Casa, the Open
+Home Foundation or Espressif.

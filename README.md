@@ -247,7 +247,12 @@ Not done: a 24-hour run, real-voice accuracy beyond one household, other units.
 - **Calls never start**: the Muse VM must accept realtime calls from the
   gadget's credentials. The log shows `muse_call: realtime: HTTP …` for each try.
 
-## Credits and licences
+## Licence and credits
+
+Apache License 2.0: see [LICENSE](LICENSE). [NOTICE](NOTICE) has the
+attributions that go with it, and the third-party parts the build pulls in under
+their own terms. If you redistribute this or a firmware built from it, include
+both.
 
 - [Muse Gadgets SDK](https://github.com/facebookincubator/muse-gadget-sdk),
   Apache-2.0, Meta Platforms: the firmware itself and the "Hey Muse" model.
