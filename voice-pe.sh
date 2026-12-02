@@ -5,7 +5,10 @@
 #   ./voice-pe.sh flash   [PORT]
 #   ./voice-pe.sh monitor [PORT]
 #   ./voice-pe.sh flash-monitor [PORT]
-#   ./voice-pe.sh save-patch      # SDK edits -> patches/0002 (see below)
+#   ./voice-pe.sh save-patch [NNNN-name.patch]   # SDK edits -> patches/
+#   ./voice-pe.sh esptool ARGS...                # esptool, environment set up
+#
+# README.md has the full setup and workflow.
 #
 # Reads the Muse SDK token from .sdk-token (gitignored) and writes it into the
 # build directory's sdkconfig. The token is never printed.
@@ -26,15 +29,27 @@ PORT="${2:-}"
 TARGET=esp32s3
 DEFAULTS="sdkconfig.defaults;devices/sdkconfig.$BOARD;$OVERLAY"
 
-# ESP-IDF v6.0.3 was installed with Python 3.12; the system python3 is newer.
-export PATH="/opt/homebrew/opt/python@3.12/libexec/bin:$PATH"
+# ESP-IDF v6.0.3's export.sh uses the first python3 on PATH and needs the one
+# install.sh ran with. On macOS with Homebrew that's python@3.12 (a newer
+# system python3 fails with "virtual environment ... not found"); set
+# IDF_PYTHON_DIR to another python3's directory to override.
+PY_DIR="${IDF_PYTHON_DIR:-/opt/homebrew/opt/python@3.12/libexec/bin}"
+[ -d "$PY_DIR" ] && export PATH="$PY_DIR:$PATH"
 IDF_DIR="${IDF_PATH:-$HOME/esp/esp-idf-v6.0.3}"
+[ -f "$IDF_DIR/export.sh" ] || { echo "error: ESP-IDF v6.0.3 not found at $IDF_DIR (set IDF_PATH)" >&2; exit 1; }
 # shellcheck disable=SC1091
 . "$IDF_DIR/export.sh" >/dev/null
 
-# save-patch: rewrite the wake-word patch from the SDK's working tree, as the
-# difference from the pinned commit plus every earlier patch. Run it after
-# editing the SDK's files, before building.
+# esptool: ESP-IDF's esptool with the environment set up, for backups and
+# erases (README.md), e.g. ./voice-pe.sh esptool --port PORT read-mac
+if [ "$ACTION" = esptool ]; then
+  shift
+  exec python -m esptool "$@"
+fi
+
+# save-patch: write the SDK's working tree into a patch, as the difference
+# from the pinned commit plus every earlier patch. Run it after editing the
+# SDK's files, before building.
 if [ "$ACTION" = save-patch ]; then
   # The last patch, or a new one named as the second argument (e.g.
   # 0004-something.patch). It gets everything the patches before it don't
@@ -64,20 +79,38 @@ if [ "$ACTION" = save-patch ]; then
   exit 0
 fi
 
-# Our patches on top of the pinned SDK (patches/*.patch, in order). Skip any
-# already applied; stop if one no longer applies (the SDK moved, or the SDK's
-# files were edited without ./voice-pe.sh save-patch).
+# Our patches on top of the pinned SDK (patches/*.patch, in order). The SDK's
+# tree must be either the pinned commit untouched (the patches are applied
+# now) or exactly the pinned commit plus every patch (nothing to do). Anything
+# else is an SDK edit not saved yet (./voice-pe.sh save-patch) or an SDK that
+# moved. Patches are checked as a stack: later ones change the context around
+# earlier ones, so one can't be tested on its own.
+stack_idx="$(mktemp)"
+rm -f "$stack_idx"
+GIT_INDEX_FILE="$stack_idx" git -C "$SDK_REPO" read-tree HEAD
 for p in "$ROOT"/patches/*.patch; do
   [ -e "$p" ] || continue
-  if git -C "$SDK_REPO" apply --reverse --check "$p" 2>/dev/null; then
-    continue
-  fi
-  git -C "$SDK_REPO" apply "$p" || {
-    echo "error: $(basename "$p") does not apply (edited the SDK? run ./voice-pe.sh save-patch)" >&2
+  GIT_INDEX_FILE="$stack_idx" git -C "$SDK_REPO" apply --cached "$p" || {
+    rm -f "$stack_idx"
+    echo "error: $(basename "$p") does not apply to the pinned SDK" >&2
     exit 1
   }
-  echo "patch applied: $(basename "$p")"
 done
+if GIT_INDEX_FILE="$stack_idx" git -C "$SDK_REPO" diff --quiet -- esp32; then
+  : # already the pinned SDK plus every patch
+elif git -C "$SDK_REPO" diff --quiet HEAD -- esp32 &&
+     [ -z "$(git -C "$SDK_REPO" ls-files --others --exclude-standard -- esp32)" ]; then
+  for p in "$ROOT"/patches/*.patch; do
+    [ -e "$p" ] || continue
+    git -C "$SDK_REPO" apply "$p"
+    echo "patch applied: $(basename "$p")"
+  done
+else
+  rm -f "$stack_idx"
+  echo "error: the SDK's files differ from the pinned SDK plus patches/ (edited the SDK? run ./voice-pe.sh save-patch)" >&2
+  exit 1
+fi
+rm -f "$stack_idx"
 
 if [ "$ACTION" = build ] || [ ! -f "$BUILD_DIR/sdkconfig" ]; then
   TOKEN_FILE="$ROOT/.sdk-token"
@@ -129,9 +162,11 @@ esac
 PORT_ARGS=()
 if [ "$ACTION" != build ]; then
   if [ -z "$PORT" ]; then
-    FOUND=(/dev/cu.usbmodem*)
-    [ "${#FOUND[@]}" -eq 1 ] && [ -e "${FOUND[0]}" ] || {
-      echo "error: pass the port; found: ${FOUND[*]}" >&2; exit 1; }
+    # The S3's own USB-Serial-JTAG: macOS, then Linux.
+    shopt -s nullglob
+    FOUND=(/dev/cu.usbmodem* /dev/ttyACM*)
+    [ "${#FOUND[@]}" -eq 1 ] || {
+      echo "error: pass the port; found: ${FOUND[*]:-none}" >&2; exit 1; }
     PORT="${FOUND[0]}"
   fi
   echo ">> $BOARD on $PORT"

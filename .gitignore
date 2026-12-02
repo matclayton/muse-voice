@@ -1,5 +1,23 @@
-# Muse SDK token (mgst_…) — never commit
+# Secrets: never commit these. The Muse SDK token (mgst_…) lives in .sdk-token;
+# voice-pe.sh copies it into the build directory's sdkconfig, which is inside
+# the SDK submodule's ignored build-home-assistant-voice/ folder.
 .sdk-token
-# Flash backups of the original Voice PE firmware
+*.token
+.env
+.env.*
+
+# Flash backups of a device's original firmware (they hold its Wi-Fi
+# credentials and pairing data). Keep them outside the repo; these catch a copy.
 backups/
+*.bin
+
+# Generated configs that would hold the token if copied out of the build dir.
+sdkconfig
+sdkconfig.old
+
+# Local noise.
 .DS_Store
+*.log
+__pycache__/
+.vscode/
+.idea/
